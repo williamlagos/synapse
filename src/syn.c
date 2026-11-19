@@ -3,6 +3,7 @@
 
 context_t* contexts = NULL;
 int active_contexts = 0;
+int max_contexts = 0;
 char current_cfgpath[256] = DEFAULT_CONFIGURATION_PATH;
 uv_loop_t* loop = NULL;
 int64_t counter = 0;
@@ -19,52 +20,66 @@ void main_cycle(uv_timer_t* handle)
         if (r->name[0] == '\0' || r->n_sensors <= 0) {
             continue;
         }
-        fprintf(stderr, "Starting configuration for %s...\n", r->name);
-        context->n_workers = r->n_sensors;
+
         if (context->workers == NULL) {
-            context->workers = calloc((size_t) context->n_workers, sizeof(uv_work_t));
+            context->n_workers = r->n_sensors;
+            context->workers = (worker_t**) calloc((size_t) context->n_workers, sizeof(worker_t*));
+            if (context->workers == NULL) {
+                continue;
+            }
         }
+
+        int all_ok = 1;
+        int any_checked = 0;
+
         for (int s = 0; s < r->n_sensors; s++) {
-            uv_work_t* worker_handle = &(context->workers[s]);
-            if (worker_handle->data == NULL) {
-                worker_t* worker = (worker_t*) calloc(1, sizeof(worker_t));
+            worker_t* worker = context->workers[s];
+            if (worker == NULL) {
+                worker = (worker_t*) calloc(1, sizeof(worker_t));
+                if (worker == NULL) {
+                    all_ok = 0;
+                    continue;
+                }
+                worker->context = context;
                 worker->status = -10;
                 worker->worker_n = s;
-                if (r->state == NULL) {
-                    worker->worker_args = strdup("");
-                } else if (r->state_args == NULL || r->state_args[0] == '\0') {
-                    worker->worker_args = strdup(r->state);
-                } else {
-                    size_t arg_len = strlen(r->state) + strlen(r->state_args) + 2;
-                    worker->worker_args = (char*) malloc(arg_len);
-                    snprintf(worker->worker_args, arg_len, "%s %s", r->state, r->state_args);
+                worker->worker_args = strdup(r->state_line ? r->state_line : "");
+                strncpy(worker->worker_name, r->sensors[s], sizeof(worker->worker_name) - 1);
+                worker->worker_name[sizeof(worker->worker_name) - 1] = '\0';
+                context->workers[s] = worker;
+            } else if (worker->status != -10) {
+                any_checked = 1;
+                if (worker->status != SUCCESS_STATUS) {
+                    all_ok = 0;
                 }
-                strncpy(worker->worker_name, context->config.sensors[s], sizeof(worker->worker_name) - 1);
-                context->workers[s].data = (void*) worker;
             } else {
-                int status = ((worker_t*) worker_handle->data)->status;
-                fprintf(stderr, "Status worker: %d\n", status);
-                if (status == SUCCESS_STATUS) {
-                    fprintf(stderr, "Condition met: command: %s %s starting\n",
-                            r->command ? r->command : "",
-                            r->command_args ? r->command_args : "");
+                all_ok = 0;
+            }
+
+            if (!worker->in_flight) {
+                async_schedule_sensor(context, s);
+            }
+        }
+
+        if (any_checked) {
+            if (all_ok) {
+                if (!context->running) {
                     async_start_process(context, i);
-                } else if (status == FAILURE_STATUS) {
-                    fprintf(stderr, "Condition not met: command: %s %s not starting\n",
-                            r->command ? r->command : "",
-                            r->command_args ? r->command_args : "");
+                }
+            } else {
+                if (context->running) {
+                    async_stop_process(context);
                 }
             }
-            fprintf(stderr, "Sensor: %s activated\n", r->sensors[s]);
-            async_schedule_sensor(context, s);
         }
     }
 }
 
-void signal_handler(uv_signal_t *req, int signum)
+void signal_handler(uv_signal_t* req, int signum)
 {
     (void) signum;
     fprintf(stdout, "Stopping synapse service.\n");
+    stop_all_processes();
     stop_switcher();
     uv_signal_stop(req);
     uv_stop(loop);
@@ -92,7 +107,6 @@ int event_loop(void)
 int main(int argc, char** argv)
 {
     int state = BACKGROUND;
-    int n_contexts = DEFAULT_MAX_CONTEXT;
     char logpath[256] = DEFAULT_LOG_PATH;
 
     for (int i = 1; i < argc; i++) {
@@ -105,21 +119,25 @@ int main(int argc, char** argv)
                 case 'l':
                     if (i + 1 < argc) {
                         strncpy(logpath, argv[++i], sizeof(logpath) - 1);
+                        logpath[sizeof(logpath) - 1] = '\0';
                     }
                     break;
                 case 'c':
                     if (i + 1 < argc) {
                         strncpy(current_cfgpath, argv[++i], sizeof(current_cfgpath) - 1);
+                        current_cfgpath[sizeof(current_cfgpath) - 1] = '\0';
                     }
                     break;
                 case 'n':
+                    /* Kept for CLI compatibility; contexts now grow dynamically */
                     if (i + 1 < argc) {
-                        n_contexts = atoi(argv[++i]);
+                        ++i;
                     }
                     break;
                 case 'b':
                     if (i + 1 < argc) {
                         strncpy(bind_host, argv[++i], sizeof(bind_host) - 1);
+                        bind_host[sizeof(bind_host) - 1] = '\0';
                     }
                     break;
                 case 'p':
@@ -149,7 +167,8 @@ int main(int argc, char** argv)
         freopen(logpath, "a", stderr);
     }
     fprintf(stderr, "Starting reading configuration on %s.\n", current_cfgpath);
-    contexts = (context_t*) calloc((size_t) n_contexts, sizeof(context_t));
-    load_config(current_cfgpath, contexts);
+    if (load_config(current_cfgpath, &contexts, &active_contexts, &max_contexts) != 0) {
+        exit(EXIT_FAILURE);
+    }
     return event_loop();
 }

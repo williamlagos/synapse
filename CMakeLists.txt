@@ -53,11 +53,13 @@ add_executable(synapse
     src/process.c
     src/switcher.c)
 
+target_compile_definitions(synapse PRIVATE
+    SYNAPSE_LIBDIR="${CMAKE_INSTALL_FULL_LIBDIR}")
 target_include_directories(synapse PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${LIBUV_INCLUDE_DIRS})
 target_link_directories(synapse PRIVATE ${LIBUV_LIBRARY_DIRS})
-target_link_libraries(synapse PRIVATE uv_sockets_dep ${LIBUV_LIBRARIES})
+target_link_libraries(synapse PRIVATE uv_sockets_dep ${LIBUV_LIBRARIES} ${CMAKE_DL_LIBS})
 
 add_library(impulse SHARED src/impulse.c)
 set_target_properties(impulse PROPERTIES POSITION_INDEPENDENT_CODE ON)

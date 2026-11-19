@@ -43,28 +43,30 @@ static void handle_switcher_command(const char* raw_cmd, char* resp, size_t resp
         for (int i = 0; i < active_contexts && offset < resp_size - 64; i++) {
             config_t* cfg = &contexts[i].config;
             int wstatus = -1;
-            if (contexts[i].workers && contexts[i].workers[0].data) {
-                wstatus = ((worker_t*) contexts[i].workers[0].data)->status;
+            if (contexts[i].workers && contexts[i].n_workers > 0 && contexts[i].workers[0]) {
+                wstatus = contexts[i].workers[0]->status;
             }
             offset += (size_t) snprintf(
                 resp + offset,
                 resp_size - offset,
-                "  [%s] command=\"%s %s\" state=\"%s %s\" last_status=%d\n",
+                "  [%s] command=\"%s\" state=\"%s\" running=%d pid=%d last_status=%d\n",
                 cfg->name[0] ? cfg->name : "unnamed",
-                cfg->command ? cfg->command : "",
-                cfg->command_args ? cfg->command_args : "",
-                cfg->state ? cfg->state : "",
-                cfg->state_args ? cfg->state_args : "",
+                cfg->command_line ? cfg->command_line : "",
+                cfg->state_line ? cfg->state_line : "",
+                contexts[i].running,
+                contexts[i].pid,
                 wstatus);
         }
     } else if (strcmp(command, "stop") == 0) {
         snprintf(resp, resp_size, "synapse: stopping\n");
+        stop_all_processes();
         uv_stop(switcher_loop);
     } else if (strcmp(command, "reload") == 0) {
-        if (current_cfgpath[0] != '\0' && contexts != NULL) {
-            load_config(current_cfgpath, contexts);
+        if (current_cfgpath[0] != '\0' && reload_config(current_cfgpath) == 0) {
+            snprintf(resp, resp_size, "synapse: reloaded (%d contexts)\n", active_contexts);
+        } else {
+            snprintf(resp, resp_size, "synapse: reload failed (%s)\n", current_cfgpath);
         }
-        snprintf(resp, resp_size, "synapse: reloaded (%d contexts)\n", active_contexts);
     } else {
         snprintf(resp, resp_size, "synapse: unknown command: %s\n", command);
     }
