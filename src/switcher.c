@@ -1,14 +1,15 @@
 #include "switcher.h"
 #include "utils.h"
+#include <stdarg.h>
 
 #define SWITCHER_BACKLOG 128
-#define SWITCHER_MAX_CMD 256
-#define SWITCHER_MAX_RESP 2048
+#define SWITCHER_MAX_CMD 512
 
 static uv_pipe_t server_pipe;
 static uvsock_server_t tcp_server;
 static int tcp_enabled = 0;
 static uint16_t active_tcp_port = 0;
+static char active_auth_token[256] = "";
 static uv_loop_t* switcher_loop;
 
 typedef struct {
@@ -16,8 +17,121 @@ typedef struct {
     uv_buf_t buf;
 } write_req_t;
 
-static void handle_switcher_command(const char* raw_cmd, char* resp, size_t resp_size)
+typedef struct {
+    char* data;
+    size_t len;
+    size_t cap;
+} strbuf_t;
+
+static void sb_init(strbuf_t* sb)
 {
+    sb->cap = 512;
+    sb->len = 0;
+    sb->data = (char*) malloc(sb->cap);
+    if (sb->data) {
+        sb->data[0] = '\0';
+    }
+}
+
+static void sb_ensure(strbuf_t* sb, size_t extra)
+{
+    if (sb->data == NULL) {
+        return;
+    }
+    if (sb->len + extra + 1 <= sb->cap) {
+        return;
+    }
+    size_t new_cap = sb->cap * 2;
+    while (new_cap < sb->len + extra + 1) {
+        new_cap *= 2;
+    }
+    char* grown = (char*) realloc(sb->data, new_cap);
+    if (grown == NULL) {
+        return;
+    }
+    sb->data = grown;
+    sb->cap = new_cap;
+}
+
+static void sb_appendf(strbuf_t* sb, const char* fmt, ...)
+{
+    if (sb->data == NULL) {
+        return;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    int needed = vsnprintf(NULL, 0, fmt, ap);
+    va_end(ap);
+    if (needed <= 0) {
+        return;
+    }
+    sb_ensure(sb, (size_t) needed);
+    va_start(ap, fmt);
+    vsnprintf(sb->data + sb->len, sb->cap - sb->len, fmt, ap);
+    va_end(ap);
+    sb->len += (size_t) needed;
+}
+
+static void sb_append_json_str(strbuf_t* sb, const char* s)
+{
+    sb_appendf(sb, "\"");
+    if (s != NULL) {
+        for (const unsigned char* p = (const unsigned char*) s; *p != '\0'; p++) {
+            switch (*p) {
+                case '"':  sb_appendf(sb, "\\\""); break;
+                case '\\': sb_appendf(sb, "\\\\"); break;
+                case '\n': sb_appendf(sb, "\\n"); break;
+                case '\r': sb_appendf(sb, "\\r"); break;
+                case '\t': sb_appendf(sb, "\\t"); break;
+                default:
+                    if (*p < 0x20) {
+                        sb_appendf(sb, "\\u%04x", (unsigned) *p);
+                    } else {
+                        sb_ensure(sb, 1);
+                        sb->data[sb->len++] = (char) *p;
+                        sb->data[sb->len] = '\0';
+                    }
+                    break;
+            }
+        }
+    }
+    sb_appendf(sb, "\"");
+}
+
+static const char* type_to_str(ctx_type_t t)
+{
+    return t == CTX_TYPE_ONESHOT ? "oneshot" : "daemon";
+}
+
+static const char* restart_to_str(ctx_restart_t r)
+{
+    switch (r) {
+        case CTX_RESTART_ON_FAILURE: return "on-failure";
+        case CTX_RESTART_NEVER:      return "never";
+        case CTX_RESTART_ALWAYS:
+        default:                     return "always";
+    }
+}
+
+static int tokens_equal(const char* a, const char* b)
+{
+    size_t la = strlen(a);
+    size_t lb = strlen(b);
+    if (la != lb) {
+        return 0;
+    }
+    unsigned char diff = 0;
+    for (size_t i = 0; i < la; i++) {
+        diff |= (unsigned char) (a[i] ^ b[i]);
+    }
+    return diff == 0;
+}
+
+static char* handle_switcher_command(const char* raw_cmd, int require_auth)
+{
+    strbuf_t sb;
+    sb_init(&sb);
+
     char command[SWITCHER_MAX_CMD];
     size_t len = strlen(raw_cmd);
     if (len >= sizeof(command)) {
@@ -30,46 +144,206 @@ static void handle_switcher_command(const char* raw_cmd, char* resp, size_t resp
         command[--len] = '\0';
     }
 
-    if (strcmp(command, "status") == 0) {
-        snprintf(resp, resp_size,
-                 "synapse: running (contexts=%d, unix=%s, tcp_port=%u)\n",
-                 active_contexts, DEFAULT_SWITCHER_PATH, (unsigned) active_tcp_port);
-    } else if (strcmp(command, "ping") == 0) {
-        snprintf(resp, resp_size, "synapse: pong\n");
-    } else if (strcmp(command, "list") == 0) {
-        size_t offset = 0;
-        offset += (size_t) snprintf(resp + offset, resp_size - offset,
-                                    "contexts (%d):\n", active_contexts);
-        for (int i = 0; i < active_contexts && offset < resp_size - 64; i++) {
-            config_t* cfg = &contexts[i].config;
-            int wstatus = -1;
-            if (contexts[i].workers && contexts[i].n_workers > 0 && contexts[i].workers[0]) {
-                wstatus = contexts[i].workers[0]->status;
-            }
-            offset += (size_t) snprintf(
-                resp + offset,
-                resp_size - offset,
-                "  [%s] command=\"%s\" state=\"%s\" running=%d pid=%d last_status=%d\n",
-                cfg->name[0] ? cfg->name : "unnamed",
-                cfg->command_line ? cfg->command_line : "",
-                cfg->state_line ? cfg->state_line : "",
-                contexts[i].running,
-                contexts[i].pid,
-                wstatus);
+    char* cmd = command;
+    if (require_auth && active_auth_token[0] != '\0') {
+        if (strncmp(cmd, "AUTH ", 5) != 0) {
+            sb_appendf(&sb, "synapse: unauthorized\n");
+            return sb.data;
         }
-    } else if (strcmp(command, "stop") == 0) {
-        snprintf(resp, resp_size, "synapse: stopping\n");
+        char* tok_start = cmd + 5;
+        char* sp = strchr(tok_start, ' ');
+        if (sp == NULL) {
+            sb_appendf(&sb, "synapse: unauthorized\n");
+            return sb.data;
+        }
+        *sp = '\0';
+        if (!tokens_equal(tok_start, active_auth_token)) {
+            sb_appendf(&sb, "synapse: unauthorized\n");
+            return sb.data;
+        }
+        cmd = sp + 1;
+        while (*cmd == ' ') {
+            cmd++;
+        }
+    }
+
+    int json_mode = 0;
+    char* arg = strchr(cmd, ' ');
+    if (arg != NULL) {
+        *arg = '\0';
+        arg++;
+        while (*arg == ' ') {
+            arg++;
+        }
+        if (strcmp(arg, "--json") == 0 || strcmp(arg, "json") == 0) {
+            json_mode = 1;
+            arg = NULL;
+        }
+    }
+
+    if (strcmp(cmd, "status") == 0) {
+        if (json_mode) {
+            sb_appendf(&sb, "{\"status\":\"running\",\"contexts\":%d,\"unix\":", active_contexts);
+            sb_append_json_str(&sb, DEFAULT_SWITCHER_PATH);
+            sb_appendf(&sb, ",\"tcp_port\":%u,\"auth_required\":%s}\n",
+                       (unsigned) active_tcp_port,
+                       active_auth_token[0] ? "true" : "false");
+        } else {
+            sb_appendf(&sb,
+                       "synapse: running (contexts=%d, unix=%s, tcp_port=%u, auth=%s)\n",
+                       active_contexts,
+                       DEFAULT_SWITCHER_PATH,
+                       (unsigned) active_tcp_port,
+                       active_auth_token[0] ? "on" : "off");
+        }
+    } else if (strcmp(cmd, "ping") == 0) {
+        if (json_mode) {
+            sb_appendf(&sb, "{\"pong\":true}\n");
+        } else {
+            sb_appendf(&sb, "synapse: pong\n");
+        }
+    } else if (strcmp(cmd, "list") == 0) {
+        if (json_mode) {
+            sb_appendf(&sb, "{\"contexts\":[");
+            for (int i = 0; i < active_contexts; i++) {
+                config_t* cfg = &contexts[i].config;
+                int wstatus = -1;
+                if (contexts[i].workers && contexts[i].n_workers > 0 && contexts[i].workers[0]) {
+                    wstatus = contexts[i].workers[0]->status;
+                }
+                if (i > 0) {
+                    sb_appendf(&sb, ",");
+                }
+                sb_appendf(&sb, "{\"name\":");
+                sb_append_json_str(&sb, cfg->name);
+                sb_appendf(&sb, ",\"type\":\"%s\",\"restart\":\"%s\",\"interval_ms\":%llu,\"enabled\":%s,\"running\":%s,\"pid\":%d,\"last_exit_status\":%lld,\"last_sensor_status\":%d",
+                           type_to_str(cfg->type),
+                           restart_to_str(cfg->restart),
+                           (unsigned long long) cfg->interval_ms,
+                           contexts[i].manual_stopped ? "false" : "true",
+                           contexts[i].running ? "true" : "false",
+                           contexts[i].pid,
+                           (long long) contexts[i].last_exit_status,
+                           wstatus);
+                sb_appendf(&sb, ",\"group\":");
+                if (cfg->group) {
+                    sb_append_json_str(&sb, cfg->group);
+                } else {
+                    sb_appendf(&sb, "null");
+                }
+                sb_appendf(&sb, ",\"workdir\":");
+                if (cfg->workdir) {
+                    sb_append_json_str(&sb, cfg->workdir);
+                } else {
+                    sb_appendf(&sb, "null");
+                }
+                sb_appendf(&sb, ",\"command\":");
+                sb_append_json_str(&sb, cfg->command_line ? cfg->command_line : "");
+                sb_appendf(&sb, ",\"state\":");
+                sb_append_json_str(&sb, cfg->state_line ? cfg->state_line : "");
+                sb_appendf(&sb, "}");
+            }
+            sb_appendf(&sb, "]}\n");
+        } else {
+            sb_appendf(&sb, "contexts (%d):\n", active_contexts);
+            for (int i = 0; i < active_contexts; i++) {
+                config_t* cfg = &contexts[i].config;
+                int wstatus = -1;
+                if (contexts[i].workers && contexts[i].n_workers > 0 && contexts[i].workers[0]) {
+                    wstatus = contexts[i].workers[0]->status;
+                }
+                sb_appendf(&sb,
+                           "  [%s] type=%s group=%s enabled=%d running=%d pid=%d last_status=%d command=\"%s\" state=\"%s\"\n",
+                           cfg->name[0] ? cfg->name : "unnamed",
+                           type_to_str(cfg->type),
+                           cfg->group ? cfg->group : "-",
+                           contexts[i].manual_stopped ? 0 : 1,
+                           contexts[i].running,
+                           contexts[i].pid,
+                           wstatus,
+                           cfg->command_line ? cfg->command_line : "",
+                           cfg->state_line ? cfg->state_line : "");
+            }
+        }
+    } else if (strcmp(cmd, "start") == 0 && arg != NULL && arg[0] != '\0') {
+        context_t* ctx = find_context(arg);
+        if (ctx == NULL) {
+            sb_appendf(&sb, "synapse: unknown context: %s\n", arg);
+        } else {
+            ctx->manual_stopped = 0;
+            ctx->pending_restart = 0;
+            async_start_process(ctx, 0);
+            sb_appendf(&sb, "synapse: started %s (pid=%d)\n", ctx->config.name, ctx->pid);
+        }
+    } else if (strcmp(cmd, "stop") == 0 && arg != NULL && arg[0] != '\0') {
+        context_t* ctx = find_context(arg);
+        if (ctx == NULL) {
+            sb_appendf(&sb, "synapse: unknown context: %s\n", arg);
+        } else {
+            ctx->manual_stopped = 1;
+            ctx->pending_restart = 0;
+            async_stop_process(ctx);
+            sb_appendf(&sb, "synapse: stopped %s\n", ctx->config.name);
+        }
+    } else if (strcmp(cmd, "restart") == 0 && arg != NULL && arg[0] != '\0') {
+        context_t* ctx = find_context(arg);
+        if (ctx == NULL) {
+            sb_appendf(&sb, "synapse: unknown context: %s\n", arg);
+        } else {
+            ctx->manual_stopped = 0;
+            if (ctx->running) {
+                ctx->pending_restart = 1;
+                async_stop_process(ctx);
+                sb_appendf(&sb, "synapse: restarting %s\n", ctx->config.name);
+            } else {
+                async_start_process(ctx, 0);
+                sb_appendf(&sb, "synapse: started %s (pid=%d)\n", ctx->config.name, ctx->pid);
+            }
+        }
+    } else if (strcmp(cmd, "switch") == 0 && arg != NULL && arg[0] != '\0') {
+        context_t* target = find_context(arg);
+        if (target == NULL) {
+            sb_appendf(&sb, "synapse: unknown context: %s\n", arg);
+        } else {
+            int stopped_peers = 0;
+            if (target->config.group != NULL && target->config.group[0] != '\0') {
+                for (int i = 0; i < active_contexts; i++) {
+                    context_t* peer = &contexts[i];
+                    if (peer == target || peer->config.group == NULL) {
+                        continue;
+                    }
+                    if (strcmp(peer->config.group, target->config.group) == 0) {
+                        peer->manual_stopped = 1;
+                        peer->pending_restart = 0;
+                        if (peer->running) {
+                            async_stop_process(peer);
+                            stopped_peers++;
+                        }
+                    }
+                }
+            }
+            target->manual_stopped = 0;
+            target->pending_restart = 0;
+            async_start_process(target, 0);
+            sb_appendf(&sb, "synapse: switched to %s (pid=%d, stopped_peers=%d)\n",
+                       target->config.name, target->pid, stopped_peers);
+        }
+    } else if (strcmp(cmd, "stop") == 0) {
+        sb_appendf(&sb, "synapse: stopping\n");
         stop_all_processes();
         uv_stop(switcher_loop);
-    } else if (strcmp(command, "reload") == 0) {
-        if (current_cfgpath[0] != '\0' && reload_config(current_cfgpath) == 0) {
-            snprintf(resp, resp_size, "synapse: reloaded (%d contexts)\n", active_contexts);
+    } else if (strcmp(cmd, "reload") == 0) {
+        if (current_cfgpath[0] != '\0' &&
+            reload_config(current_cfgpath, current_confdir[0] ? current_confdir : NULL) == 0) {
+            sb_appendf(&sb, "synapse: reloaded (%d contexts)\n", active_contexts);
         } else {
-            snprintf(resp, resp_size, "synapse: reload failed (%s)\n", current_cfgpath);
+            sb_appendf(&sb, "synapse: reload failed (%s)\n", current_cfgpath);
         }
     } else {
-        snprintf(resp, resp_size, "synapse: unknown command: %s\n", command);
+        sb_appendf(&sb, "synapse: unknown command: %s\n", cmd);
     }
+
+    return sb.data;
 }
 
 /* -------------------------------------------------------------------------
@@ -95,10 +369,14 @@ static void on_pipe_write(uv_write_t* req, int status)
     }
 }
 
-static void send_pipe_response(uv_stream_t* client, const char* response)
+static void send_pipe_response(uv_stream_t* client, char* response)
 {
+    if (response == NULL) {
+        uv_close((uv_handle_t*) client, on_pipe_client_close);
+        return;
+    }
     write_req_t* wr = (write_req_t*) malloc(sizeof(write_req_t));
-    wr->buf = uv_buf_init(strdup(response), (unsigned int) strlen(response));
+    wr->buf = uv_buf_init(response, (unsigned int) strlen(response));
     uv_write((uv_write_t*) wr, client, &wr->buf, 1, on_pipe_write);
 }
 
@@ -117,8 +395,7 @@ static void on_pipe_read(uv_stream_t* client, ssize_t nread, const uv_buf_t* buf
         memcpy(raw, buf->base, len);
         raw[len] = '\0';
 
-        char resp[SWITCHER_MAX_RESP];
-        handle_switcher_command(raw, resp, sizeof(resp));
+        char* resp = handle_switcher_command(raw, 0);
         send_pipe_response(client, resp);
     } else if (nread < 0) {
         if (nread != UV_EOF) {
@@ -173,9 +450,13 @@ static void on_tcp_read(uvsock_client_t* client, const char* data, ssize_t lengt
         memcpy(raw, data, len);
         raw[len] = '\0';
 
-        char resp[SWITCHER_MAX_RESP];
-        handle_switcher_command(raw, resp, sizeof(resp));
-        uvsock_write(client, resp, strlen(resp), on_tcp_write_done);
+        char* resp = handle_switcher_command(raw, 1);
+        if (resp != NULL) {
+            uvsock_write(client, resp, strlen(resp), on_tcp_write_done);
+            free(resp);
+        } else {
+            uvsock_client_close(client, on_tcp_client_closed);
+        }
     } else {
         uvsock_client_close(client, on_tcp_client_closed);
     }
@@ -198,9 +479,15 @@ static void on_new_tcp_connection(uvsock_server_t* server, uvsock_client_t* clie
  * Lifecycle
  * ---------------------------------------------------------------------- */
 
-void start_switcher(uv_loop_t* lp, const char* tcp_host, uint16_t tcp_port)
+void start_switcher(uv_loop_t* lp, const char* tcp_host, uint16_t tcp_port, const char* auth_token)
 {
     switcher_loop = lp;
+    if (auth_token != NULL && auth_token[0] != '\0') {
+        strncpy(active_auth_token, auth_token, sizeof(active_auth_token) - 1);
+        active_auth_token[sizeof(active_auth_token) - 1] = '\0';
+    } else {
+        active_auth_token[0] = '\0';
+    }
 
     uv_fs_t unlink_req;
     uv_fs_unlink(lp, &unlink_req, DEFAULT_SWITCHER_PATH, NULL);
@@ -216,16 +503,20 @@ void start_switcher(uv_loop_t* lp, const char* tcp_host, uint16_t tcp_port)
     }
 
     if (tcp_port > 0) {
+        const char* host = tcp_host ? tcp_host : "0.0.0.0";
         if (uvsock_server_init(&tcp_server, lp) == 0 &&
-            uvsock_server_bind(&tcp_server, tcp_host, tcp_port) == 0 &&
+            uvsock_server_bind(&tcp_server, host, tcp_port) == 0 &&
             uvsock_server_listen(&tcp_server, SWITCHER_BACKLOG, on_new_tcp_connection) == 0) {
             tcp_enabled = 1;
             active_tcp_port = tcp_port;
-            fprintf(stderr, "Switcher listening on tcp://%s:%u (via libsockets)\n",
-                    tcp_host ? tcp_host : "0.0.0.0", (unsigned) tcp_port);
+            fprintf(stderr, "Switcher listening on tcp://%s:%u (via libsockets, auth=%s)\n",
+                    host, (unsigned) tcp_port, active_auth_token[0] ? "token" : "none");
+            if (strcmp(host, "0.0.0.0") == 0 && active_auth_token[0] == '\0') {
+                fprintf(stderr, "Warning: TCP switcher bound to 0.0.0.0 without authentication token (-t / SYNAPSE_TOKEN)\n");
+            }
         } else {
             fprintf(stderr, "Switcher: failed to bind/listen on tcp://%s:%u\n",
-                    tcp_host ? tcp_host : "0.0.0.0", (unsigned) tcp_port);
+                    host, (unsigned) tcp_port);
         }
     }
 }
