@@ -52,6 +52,8 @@ Mkfile.old
 dkms.conf
 
 # CMake files
+build/
+build-*/
 CMakeLists.txt.user
 CMakeCache.txt
 CMakeFiles
@@ -64,9 +66,14 @@ compile_commands.json
 CTestTestfile.cmake
 _deps
 
+# Logs & OS artifacts
+*.log
+.DS_Store
+
 eos
 efforia
 synapse
+synapse-client
 *.so*
 *.o
 *.file

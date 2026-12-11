@@ -7,11 +7,37 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 include(GNUInstallDirs)
 include(FetchContent)
 
+option(SYNAPSE_INSTALL_SYSTEMD "Install systemd service unit" OFF)
+
+find_package(Threads REQUIRED)
+
 # ---------------------------------------------------------------------------
-# Find system libuv via pkg-config
+# Find libuv (sysroot-friendly find_library/find_path for cross-compilation,
+# falling back to pkg-config on native hosts)
 # ---------------------------------------------------------------------------
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(LIBUV REQUIRED libuv)
+if(CMAKE_CROSSCOMPILING)
+    find_path(LIBUV_INCLUDE_DIRS NAMES uv.h)
+    find_library(LIBUV_LIBRARIES NAMES uv libuv)
+    set(LIBUV_LIBRARY_DIRS "")
+    if(NOT LIBUV_INCLUDE_DIRS OR NOT LIBUV_LIBRARIES)
+        find_package(PkgConfig QUIET)
+        if(PkgConfig_FOUND)
+            pkg_check_modules(LIBUV REQUIRED libuv)
+        else()
+            message(FATAL_ERROR "libuv not found in cross-compilation sysroot")
+        endif()
+    endif()
+else()
+    find_package(PkgConfig QUIET)
+    if(PkgConfig_FOUND)
+        pkg_check_modules(LIBUV libuv)
+    endif()
+    if(NOT LIBUV_FOUND)
+        find_path(LIBUV_INCLUDE_DIRS NAMES uv.h REQUIRED)
+        find_library(LIBUV_LIBRARIES NAMES uv libuv REQUIRED)
+        set(LIBUV_LIBRARY_DIRS "")
+    endif()
+endif()
 
 # ---------------------------------------------------------------------------
 # Locate or fetch libsockets (uv_sockets)
@@ -59,7 +85,11 @@ target_include_directories(synapse PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${LIBUV_INCLUDE_DIRS})
 target_link_directories(synapse PRIVATE ${LIBUV_LIBRARY_DIRS})
-target_link_libraries(synapse PRIVATE uv_sockets_dep ${LIBUV_LIBRARIES} ${CMAKE_DL_LIBS})
+target_link_libraries(synapse PRIVATE
+    uv_sockets_dep
+    ${LIBUV_LIBRARIES}
+    ${CMAKE_DL_LIBS}
+    Threads::Threads)
 
 add_library(impulse SHARED src/impulse.c)
 set_target_properties(impulse PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -69,10 +99,13 @@ target_include_directories(synapse-client PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${LIBUV_INCLUDE_DIRS})
 target_link_directories(synapse-client PRIVATE ${LIBUV_LIBRARY_DIRS})
-target_link_libraries(synapse-client PRIVATE uv_sockets_dep ${LIBUV_LIBRARIES})
+target_link_libraries(synapse-client PRIVATE
+    uv_sockets_dep
+    ${LIBUV_LIBRARIES}
+    Threads::Threads)
 
 # ---------------------------------------------------------------------------
-# Installation rules (for PKGBUILD & container builds)
+# Installation rules (for PKGBUILD, cross-bundles & container builds)
 # ---------------------------------------------------------------------------
 install(TARGETS synapse synapse-client
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
@@ -82,3 +115,10 @@ install(TARGETS impulse
 
 install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/default.cfg
     DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/synapse)
+
+install(DIRECTORY DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/synapse/conf.d)
+
+if(SYNAPSE_INSTALL_SYSTEMD)
+    install(FILES ${CMAKE_CURRENT_SOURCE_DIR}/synapse.service
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/system)
+endif()
